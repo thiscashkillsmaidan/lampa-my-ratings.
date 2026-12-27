@@ -1,5 +1,5 @@
 /*
- * My Ratings for Lampa • 0.1.0
+ * My Ratings for Lampa • 0.1.1
  * Personal scores and a reversible watched filter.
  * No external requests or credentials.
  */
@@ -10,7 +10,7 @@
     if (!L || !L.Listener) return;
     w.__personalRatingsLoaded = true;
     var KEY = 'personal_ratings_nk_v1';
-    var state = {version: 1, filter: false, records: []};
+    var state = {version: 1, filterRevision: 2, filter: false, records: []};
     var storageOK = true, started = false, cardButton = null;
     var raw;
     try {
@@ -19,6 +19,8 @@
             var parsed = JSON.parse(raw);
             if (parsed.version !== 1 || !Array.isArray(parsed.records)) throw Error('format');
             state = parsed;
+            // Require explicit opt-in again after the compatibility update.
+            if (state.filterRevision !== 2) { state.filter = false; state.filterRevision = 2; }
         }
     } catch (e) { storageOK = false; }
 
@@ -41,10 +43,10 @@
     }
     function norm(s) { return String(s || '').trim().toLowerCase().replace(/ё/g, 'е').replace(/\s+/g,' '); }
     function typeOf(c, hint) {
-        var t = c.media_type || c.type || hint;
+        var t = c.media_type || hint || c.type;
         if (t === 'tv' || t === 'serial' || t === 'series') return 'tv';
         if (t === 'movie' || t === 'film') return 'movie';
-        if (t && t !== 'video') return null;
+        if (t === 'person' || t === 'collection' || t === 'category' || t === 'episode') return null;
         if (c.first_air_date || c.original_name || c.number_of_seasons || c.name && !c.title) return 'tv';
         if (c.title || c.original_title || c.release_date) return 'movie';
         return null;
@@ -129,26 +131,34 @@
             return cb.apply(this,args);
         };
     }
-    function installMainFilter() {
+    var mainOriginal = null, mainWrapper = null;
+    function syncMainFilter() {
         if (!L.Api || typeof L.Api.main !== 'function') return;
-        var orig = L.Api.main;
-        if (orig.__personalRatings) return;
-        var wrapped = function(params,done) {
+        if (!state.filter || !storageOK) {
+            // Never replace another plugin's function. If it wraps ours,
+            // ours becomes a transparent pass-through.
+            if (mainWrapper && L.Api.main === mainWrapper) L.Api.main = mainOriginal;
+            return;
+        }
+        if (L.Api.main === mainWrapper) return;
+        if (mainWrapper && L.Api.main === mainOriginal) { L.Api.main = mainWrapper; return; }
+        if (mainWrapper) {
+            // Another plugin may have captured the previous wrapper.
+            // Avoid stacking wrappers; let it keep the original chain.
+            return;
+        }
+        var original = L.Api.main;
+        mainOriginal = original;
+        mainWrapper = function(params,done) {
+            if (!state.filter || !storageOK || typeof done !== 'function')
+                return original.apply(this,arguments);
             var args = Array.prototype.slice.call(arguments), src = params && params.source;
-            if (typeof done === 'function') args[1] = wrapCallback(done,src);
-            var result = orig.apply(this,args);
-            // Some sources return a loader for the next batch of rows.
-            if (typeof result === 'function') {
-                return function(next) {
-                    var more = Array.prototype.slice.call(arguments);
-                    if (typeof next === 'function') more[0] = wrapCallback(next,src);
-                    return result.apply(this,more);
-                };
-            }
-            return result;
+            args[1] = wrapCallback(done,src);
+            // Preserve the returned loader itself, including its identity,
+            // properties and calling convention. Only initial rows are filtered.
+            return original.apply(this,args);
         };
-        wrapped.__personalRatings = true;
-        L.Api.main = wrapped;
+        L.Api.main = mainWrapper;
     }
     function active() {
         try { return L.Controller.enabled().name || 'content'; } catch(e) {return 'content';}
@@ -206,10 +216,10 @@
             {title:'Скрывать просмотренное: '+(state.filter?'Да':'Нет'),action:'toggle'},
             {title:'Скопировать резервную копию',action:'export'}
         ];
-        select('Мои оценки',items,function(item){
+        select('Мои оценки · 0.1.1',items,function(item){
             if(item.action==='toggle') {
                 var next=copy(state); next.filter=!state.filter;
-                if(commit(next)) notify('Обнови главную страницу для применения фильтра');
+                if(commit(next)) { syncMainFilter(); notify('Обнови главную страницу для применения фильтра'); }
                 menu(previous);
             } else if(item.action==='export'){
                 var serialized=JSON.stringify(state);
@@ -224,21 +234,57 @@
     function start() {
         if(started) return;
         var $ = w.jQuery || w.$;
-        if(!$ || !L.Select || !L.Menu) return;
+        if(!$ || !L.Select) return;
         started=true;
-        installMainFilter();
-        if(typeof L.Menu.addButton==='function') L.Menu.addButton(icon,'Мои оценки',function(){menu(active());});
-        L.Listener.follow('full',function(e){
-            if(e.type!=='complite' || !e.data || !e.data.movie || !e.object || !e.object.activity) return;
-            var c=e.data.movie, meta=identity(c,c.source || (e.object.source) || (L.Storage && L.Storage.field && L.Storage.field('source')));
-            if(!meta) return;
-            var root=$(e.object.activity.render());
-            var target=root.find('.full-start-new__buttons, .full-start__buttons').first();
-            if(!target.length || target.find('.personal-rating-button').length) return;
-            var node=$('<div class="full-start__button selector personal-rating-button">'+icon+'<span class="personal-rating-label"></span><span class="personal-rating-mark"></span></div>');
-            cardButton={meta:meta,node:node}; updateButton(meta);
-            node.on('hover:enter',function(){var previous=active();edit(meta,c,function(){back(previous);});});
-            target.append(node);
+        function guarded(fn) {
+            try { fn(); } catch(err) {
+                if(w.console && w.console.warn) w.console.warn('[Мои оценки 0.1.1]',err);
+            }
+        }
+        // One extension must never abort Lampa's own listener dispatch.
+        guarded(function(){syncMainFilter();});
+        guarded(function(){
+            L.Listener.follow('full',function(e){
+                if(!e || e.type!=='complite') return;
+                guarded(function(){
+                    var data=e.data || {}, obj=e.object || {}, activity=obj.activity;
+                    var c=data.movie || data.card || obj.movie;
+                    if(!c && L.Activity && L.Activity.active) {
+                        var activeCard=L.Activity.active();
+                        c=activeCard && (activeCard.card || activeCard.movie);
+                    }
+                    if(!c) return;
+                    var source=c.source || obj.source;
+                    if(!source && L.Storage && L.Storage.field) {
+                        try { source=L.Storage.field('source'); } catch(err) {}
+                    }
+                    var meta=identity(c,source);
+                    if(!meta) return;
+                    var root=activity && activity.render ? $(activity.render()) : $(e.render || []);
+                    if(!root.length) return;
+                    if(root.find('.personal-rating-button').length) return;
+                    var target=root.find('.full-start-new__buttons, .full-start__buttons').first();
+                    if(!target.length) target=root.find('.view--torrent, .view--online, .full-start__button').first().parent();
+                    if(!target.length) return;
+                    var node=$('<div class="full-start__button selector personal-rating-button">'+icon+'<span class="personal-rating-label"></span><span class="personal-rating-mark"></span></div>');
+                    cardButton={meta:meta,node:node}; updateButton(meta);
+                    node.on('hover:enter',function(){var previous=active();edit(meta,c,function(){back(previous);});});
+                    target.append(node);
+                });
+            });
+        });
+        guarded(function(){
+            if(L.Menu && typeof L.Menu.addButton==='function') L.Menu.addButton(icon,'Мои оценки',function(){menu(active());});
+        });
+        guarded(function(){
+            if(!L.SettingsApi || !L.SettingsApi.addParam || !L.SettingsApi.addComponent) return;
+            L.SettingsApi.addComponent({component:'personal_ratings_nk',name:'Мои оценки',icon:icon});
+            L.SettingsApi.addParam({
+                component:'personal_ratings_nk',
+                param:{name:'personal_ratings_open',type:'button'},
+                field:{name:'Открыть мои оценки',description:'Версия 0.1.1'},
+                onRender:function(item){item.on('hover:enter',function(){menu(active());});}
+            });
         });
     }
     if(w.appready) start(); else L.Listener.follow('app',function(e){if(e.type==='ready') start();});
